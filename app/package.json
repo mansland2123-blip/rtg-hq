@@ -1,0 +1,11 @@
+{
+  "name": "rtg-hq",
+  "productName": "RTG HQ",
+  "version": "2.0.1",
+  "description": "Your Road to Glory career, on and off the field",
+  "main": "boot.js",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0"
+  }
+}

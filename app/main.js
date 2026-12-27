@@ -1,0 +1,50 @@
+const {app,BrowserWindow,ipcMain,dialog,shell,Menu,safeStorage}=require('electron');
+const fs=require('fs'),path=require('path'),{list,search,emulator}=require('./finder'),AI=require('./ai'),UP=require('./updater'),TP=require('./portal');
+app.setAppUserModelId('RTGHQ');
+let win,cfg={dir:null,provider:'claude',keys:{},models:{},base:'',feed:''};const opened=new Set();
+const file=()=>path.join(app.getPath('userData'),'settings.json');
+const store=()=>{try{fs.writeFileSync(file(),JSON.stringify(cfg))}catch{}};
+const read=f=>{try{return JSON.parse(fs.readFileSync(f,'utf8'))}catch{return null}};
+const key=id=>{try{return cfg.keys[id]?safeStorage.decryptString(Buffer.from(cfg.keys[id],'base64')):null}catch{return null}};
+const conn=(id=cfg.provider)=>{const k=key(id),base=id==='custom'?cfg.base:AI.PROV[id].base,model=cfg.models[id]||(id==='claude'?'claude-opus-5-6':'');return{id,key:k,base,model,linked:id==='custom'?!!base:!!k,ready:(id==='custom'?!!base:!!k)&&!!model}};
+function roots(){if(process.env.PHQ_ROOT)return[process.env.PHQ_ROOT];const h=app.getPath('home'),r=['desktop','downloads','documents'].map(n=>{try{return app.getPath(n)}catch{return h}});r.push(h);
+  if(process.platform==='win32')for(const c of'CDEFGHIJ')if(fs.existsSync(c+':\\'))r.push(c+':\\');return r}
+const saves=()=>cfg.dir?list(cfg.dir):[];
+const info=()=>({dir:cfg.dir,saves:saves(),emu:!!(cfg.dir&&emulator(cfg.dir)),ai:conn().ready,provider:cfg.provider,model:conn().model,base:cfg.base,prov:Object.keys(AI.PROV).map(id=>({id,name:AI.PROV[id].name,linked:conn(id).linked,page:!!AI.PROV[id].page})),feed:cfg.feed,up:UP.status()});
+const h=(n,f)=>ipcMain.handle(n,(_e,...a)=>f(...a));
+h('start',()=>{if(!cfg.dir||!fs.existsSync(cfg.dir)){cfg.dir=search(roots());if(cfg.dir)store()}return info()});
+h('info',info);
+h('pickDir',async()=>{const r=await dialog.showOpenDialog(win,{title:'Choose the RPCS3 savedata folder',properties:['openDirectory'],defaultPath:cfg.dir||undefined});if(r.canceled)return null;cfg.dir=r.filePaths[0];store();return info()});
+h('pickFile',async()=>{const r=await dialog.showOpenDialog(win,{title:'Open a Road to Glory save (USR-DATA)',properties:['openFile'],defaultPath:cfg.dir||undefined});if(r.canceled)return null;const p=r.filePaths[0];opened.add(p);return{name:path.basename(path.dirname(p)),path:p,m:Math.floor(fs.statSync(p).mtimeMs)}});
+h('read',p=>{if(!opened.has(p)&&!saves().some(s=>s.path===p))throw Error('That save is not in your folder.');return fs.promises.readFile(p)});
+const bdir=()=>path.join(app.getPath('userData'),'backups'),mine=p=>{if(!opened.has(p)&&!saves().some(s=>s.path===p))throw Error('That save is not in your folder.')};
+h('transfer',(p,m,mv)=>{try{mine(p);const r=TP.apply(bdir(),p,m,mv);return{ok:true,...r,m:Math.floor(fs.statSync(p).mtimeMs)}}catch(e){return{ok:false,msg:e.message}}});
+h('restore',(p,m,n)=>{try{mine(p);TP.restore(bdir(),p,m,n);return{ok:true}}catch(e){return{ok:false,msg:e.message}}});
+// school logos come from ESPN by team number and stay on this PC, so each one is downloaded once
+const PNG=b=>b.length>100&&b.length<2e6&&b.readUInt32BE(0)===0x89504e47;
+h('logos',async ids=>{const d=path.join(app.getPath('userData'),'logos'),out={};await fs.promises.mkdir(d,{recursive:true}).catch(()=>{});
+  await Promise.all((Array.isArray(ids)?ids:[]).filter(i=>Number.isInteger(i)&&i>0&&i<1e6).slice(0,24).map(async i=>{const f=path.join(d,i+'.png');let b=await fs.promises.readFile(f).catch(()=>null);
+    if(!b||!PNG(b)){b=null;for(const v of['500-dark','500'])try{const r=await fetch(`https://a.espncdn.com/i/teamlogos/ncaa/${v}/${i}.png`,{signal:AbortSignal.timeout(15000)});if(!r.ok)continue;const x=Buffer.from(await r.arrayBuffer());if(PNG(x)){b=x;await fs.promises.writeFile(f,b).catch(()=>{});break}}catch{}}
+    if(b)out[i]='data:image/png;base64,'+b.toString('base64')}));return out});
+h('starter',()=>fs.promises.readFile(path.join(global.PHQ.base,'starter.gz')).catch(()=>null));
+h('setKey',(id,k)=>{if(!AI.PROV[id])return{ok:false,msg:'Unknown provider.'};if(!k){delete cfg.keys[id];if(id==='custom')cfg.base='';store();return{ok:true}}
+  if(!safeStorage.isEncryptionAvailable()||(process.platform==='linux'&&safeStorage.getSelectedStorageBackend()==='basic_text'&&!process.env.PHQ_ROOT))return{ok:false,msg:'This computer cannot store the key safely, so it was not saved.'};
+  cfg.keys[id]=safeStorage.encryptString(String(k).trim()).toString('base64');store();return{ok:true}});
+h('setBase',u=>{u=String(u||'').trim();if(!AI.okBase(u))return{ok:false,msg:'Use an https address, or http for a computer on your own network.'};if(u!==cfg.base)delete cfg.keys.custom;cfg.base=u;store();return{ok:true}});
+h('setProvider',id=>{if(AI.PROV[id]){cfg.provider=id;store()}return info()});
+h('models',()=>AI.models(conn()));
+h('setModel',m=>{cfg.models[cfg.provider]=String(m).trim();store();return info()});
+h('ask',q=>AI.ask(conn(),q));
+h('launch',async()=>{const e=cfg.dir&&emulator(cfg.dir);return e?await shell.openPath(e):'RPCS3 was not found next to that save folder.'});
+h('keyPage',()=>{const p=AI.PROV[cfg.provider].page;if(p)shell.openExternal(p)});
+const tryUp=async f=>{try{return{ok:true,...await f(),up:UP.status()}}catch(e){return{ok:false,msg:e.message}}};
+h('setFeed',s=>{s=String(s||'').trim();if(s&&!UP.feed(s))return{ok:false,msg:'Enter it as name/repository.'};cfg.feed=s;store();return{ok:true}});
+h('checkUpdate',()=>cfg.feed?tryUp(()=>UP.check(cfg.feed)):{ok:false,msg:'Add the update address first.'});
+h('updateFile',async()=>{const r=await dialog.showOpenDialog(win,{title:'Choose an RTG HQ update file',properties:['openFile'],filters:[{name:'Update',extensions:['json']}],defaultPath:app.getPath('downloads')});return r.canceled?null:tryUp(()=>UP.install(fs.readFileSync(r.filePaths[0],'utf8')))});
+h('restart',()=>{app.relaunch();app.quit()});
+h('ready',()=>{global.PHQ.ready()});
+const front=()=>{if(win){win.isMinimized()&&win.restore();win.focus()}};ipcMain.on('front',front);app.on('second-instance',front);
+app.whenReady().then(()=>{if(process.env.PHQ_ROOT&&process.platform==='linux')safeStorage.setUsePlainTextEncryption(true);Object.assign(cfg,read(path.join(app.getPath('userData'),'folder.json'))||{},read(file())||{});if(!cfg.feed||cfg.feed==='mansland2123-blip/program-hq')cfg.feed='mansland2123-blip/rtg-hq';if(cfg.key){cfg.keys={...cfg.keys,claude:cfg.key};delete cfg.key}if(cfg.model){cfg.models={...cfg.models,claude:cfg.model};delete cfg.model}store();Menu.setApplicationMenu(null);
+  win=new BrowserWindow({width:1360,height:900,minWidth:760,minHeight:560,title:'RTG HQ',icon:path.join(__dirname,'icon.png'),backgroundColor:'#0a0c0f',webPreferences:{preload:path.join(__dirname,'preload.js'),backgroundThrottling:false}});
+  win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',e=>e.preventDefault());win.loadFile(path.join(__dirname,'index.html'))});
+app.on('window-all-closed',()=>app.quit());
